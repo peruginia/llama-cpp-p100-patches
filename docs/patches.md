@@ -2,11 +2,47 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-43 patches, grouped by scope below; the application order is the file
+36 patches, grouped by scope below; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 43 are generated against llama.cpp `v0.6.0`, where they
+on earlier ones. All 36 are generated against llama.cpp `v1.1.0`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
+
+Patch 08 `mmvq-mmid-batch-sm60` was deleted at `v1.1.0`. Upstream now always
+uses MMVQ for `MUL_MAT_ID` on sm_60 itself (ggml-org/llama.cpp#27828), which is
+what the patch did.
+
+Patch 17 `norm-register-cache` was deleted at `v1.1.0`. Upstream rewrote
+`rms_norm_f32` with a vectorized path that loads each row into registers once
+(`xs[vpt]`, ggml-org/llama.cpp#32500), so the second read the patch removed is
+gone for the cases it measured. The scalar fallback and `l2_norm` still read
+twice; the patch's version of those was not re-measured on the new kernel.
+
+Patch 32 `sched-split-prefetch` was deleted at `v1.1.0`. Upstream's scheduler
+now prefetches the next split's inputs while the current one computes
+(`ggml_backend_sched_prefetch_inputs`), which is the same idea.
+
+Patch 39 `gdn-lanes-per-column` was deleted at `v1.1.0`. It was an
+environment-gated tuning knob (`GGML_GDN_LPC`, off by default), and upstream
+rewrote the kernel's warp mapping (several columns per warp, `lanes_per_col`,
+chunked MMA path), so the knob no longer describes the same kernel. It has to
+be re-derived and re-measured before it can come back.
+
+Patch 42 `qwen4exp-hc-exact` was deleted at `v1.1.0`. Upstream folds the `1/hc`
+scale into the hyper-connection weights itself and tracks it with
+`hc_prescaled()` (`hc_prescaled_set`), which is the first half of the patch; the
+second half (dropping the `CONT` before the stream average) is upstream since
+`v0.5.0`. Nothing is left to add.
+
+Patch 45 `qwen4exp-qsa-sparse-gather` has no `v1.1.0` rebase yet. Upstream's
+QSA path and the k-pool changed enough that the gather has to be rewritten on
+top of them (and re-measured). It is not part of the set.
+
+Patch 46 `qwen4exp-moe-expert-cache` was deleted at `v1.1.0`. Upstream now
+ships an expert cache of its own (`llama_moe_cache`, `--moe-cache` /
+`cparams.moe_cache_size`), with the same shape: a GPU slot per layer, the
+routing history collected at `set_input`, hits computed by the GPU and misses
+by the CPU with an invalid id.
 
 Patch 43 `fuse-hc-combine` was deleted at `v0.5.0`. Upstream added dedicated
 `GGML_OP_DSV4_HC_PRE` / `DSV4_HC_POST` ops for hyper-connections and enabled
@@ -99,7 +135,7 @@ not done without DP4A. The kernel is 20.1% of an MoE decode step.
 every GPU gets 4 and upstream's 2 is not preserved anywhere. Only sm_60 was
 measured; if you are on Turing or later, measure or revert this one.
 
-### 08 · `mmvq-mmid-batch-sm60` — `pre-Volta`
+### 08 · `mmvq-mmid-batch-sm60` — `pre-Volta` — **deleted at `v1.1.0`**
 
 The table gating quantized `MUL_MAT_ID` into the fused MoE matvec is keyed on
 `cc < VOLTA`, lumping sm_60 in with sm_61. They differ in exactly the thing
@@ -302,7 +338,7 @@ applies.
 
 At the real shape: **11.26 → 4.96 µs per call (−56%)**, +0.82% end-to-end.
 
-### 17 · `norm-register-cache` — `CUDA`
+### 17 · `norm-register-cache` — `CUDA` — **deleted at `v1.1.0`**
 
 `rms_norm_f32` and `l2_norm_f32` read `x` twice: once for the sum of squares,
 once to scale. Single-token decode gives them `grid = (1,1)` — one of 56 SMs —
@@ -836,7 +872,7 @@ Kill switches: `GGML_CUDA_DISABLE_CONCAT_ROWS`,
 
 ---
 
-### 39 · `gdn-lanes-per-column` — `CUDA`
+### 39 · `gdn-lanes-per-column` — `CUDA` — **deleted at `v1.1.0`**
 
 The gated delta-net kernel spreads one state column over a whole warp, so every
 token pays a full warp reduction per column. Making lanes-per-column a template
@@ -992,7 +1028,7 @@ changing at 5 and above.
 
 ---
 
-### 32 · `sched-split-prefetch` — `host`
+### 32 · `sched-split-prefetch` — `host` — **deleted at `v1.1.0`**
 
 When a graph alternates GPU and CPU splits, the GPU sits idle through every CPU
 split even though part of the *preceding* GPU split produces nothing that split
@@ -1190,7 +1226,7 @@ Long-context accuracy over the same span went 59/78 → 62/78 (26 questions at
 three depths, McNemar p = 1.000 on every comparison), measured during
 development rather than on a release build.
 
-### 42 · `qwen4exp-hc-exact` — `model`
+### 42 · `qwen4exp-hc-exact` — `model` — **deleted at `v1.1.0`**
 
 Hyper-connections are about 23% of decode GPU time on this model: four low-rank
 matmuls per layer plus the element-wise glue. Two changes remain:
@@ -1230,7 +1266,7 @@ for training. The `CONT` removal
 is on with no kill switch; its bit-identity rests on the whole-set comparison at
 the top of this section rather than on a check of its own.
 
-### 45 · `qwen4exp-qsa-sparse-gather` — `model`
+### 45 · `qwen4exp-qsa-sparse-gather` — `model` — **not in the `v1.1.0` set**
 
 Upstream selects the cells through its k-pool but still runs dense flash
 attention over the whole cache, with the selection scattered into an
@@ -1290,7 +1326,7 @@ The chunked output is joined with a pairwise concat tree rather than a
 left-leaning chain, which would recopy every earlier chunk at each step.
 `LLAMA_QSA_TREE_CONCAT`, which used to select the tree, no longer has an effect.
 
-### 46 · `qwen4exp-moe-expert-cache` — `model`
+### 46 · `qwen4exp-moe-expert-cache` — `model` — **deleted at `v1.1.0`**
 
 With 48 layers of 512 experts the routed weights do not fit on a 16 GiB card, so
 `--n-cpu-moe 48` computes them on the CPU. This keeps the recently used ones on

@@ -1,12 +1,12 @@
 # llama-cpp-p100-patches
 
-[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 43 本。
+[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 36 本 (`v1.1.0` 対応)。
 **Tesla P100 (GP100, sm_60)** 上で開発し、実測した。
 
 English: [README.md](README.md)
 
 ```console
-$ nix build github:shinbunbun/llama-cpp-p100-patches#llama-cpp-sm60
+$ nix build github:peruginia/llama-cpp-p100-patches#llama-cpp-sm60
 ```
 
 出発点は GP100 である。Pascal の中でこのチップだけが DP4A を持たず、代わりに
@@ -14,7 +14,7 @@ $ nix build github:shinbunbun/llama-cpp-p100-patches#llama-cpp-sm60
 cuBLAS に落ちる一方で、このカードが本当に得意な命令は使われないままになる。
 名前に `sm60` が付くパッチは、この非対称性を突いたものである。
 
-**とはいえ、43 本のうち Pascal 世代以前に限定されているのは 8 本だけである。** もう 1 本は
+**とはいえ、36 本のうち Pascal 世代以前に限定されているのは 7 本だけである。** もう 1 本は
 アーキテクチャで分岐しない定数を変えるので、全 GPU に影響する。残る 34 本はハードウェアに
 依存しない。内訳はカーネル融合、添字計算の修正、ホスト側のサンプラー経路 2 本、
 スケジューラ 5 本、行全体のソートを避ける `top_k` 経路 2 本、仕事量に起動形状を合わせた
@@ -38,6 +38,32 @@ prefill が −58.8%** (431 → 177 秒)、**40k decode が −52%** (約 101 �
 [docs/patches.ja.md](docs/patches.ja.md) にある。
 
 ## 全体でどれだけ速くなるか
+
+**現在のセットは `v1.1.0` に対して生成しており、以下がそのツリー上での値である。**
+Qwen3.8-27B UD-Q4_K_XL (`qwen35`、27.32 B パラメータ、16.44 GiB、全層 GPU、
+`-ngl 99 -fa 1`) を、このマシンの P100 2 枚 (レイヤ分割、CUDA 12.2、ドライバ
+580.178.04) で測った。両腕を交互に測り、各実行前に 42 °C 以下まで冷まし、4 ラウンドで
+初回は破棄している。
+
+| ワークロード | 無改変 `v1.1.0` | パッチ `v1.1.0` | |
+|---|---:|---:|---:|
+| `llama-bench -p 512 -n 64 -r 3`、pp512 | 142.2 t/s | 142.2 t/s | 0.0% |
+| `llama-bench -p 512 -n 64 -r 3`、tg64 | 12.77 t/s | **17.15 t/s** | **+34.3%** |
+| `llama-server`、投機なし、decode | 12.63 t/s | **17.11 t/s** | **+35.5%** |
+| `llama-server` + MTP (`draft-mtp`、n-max 4、p-min 0.75) | 16.99 t/s | **19.83 t/s** | **+16.7%** |
+| perplexity、固定テキスト | 8.0938 | 8.0864 | 変化なし (浮動小数点のノイズ) |
+
+サーバの行は temperature 0 で 256 トークン生成したときの値で、サーバ自身が返す
+`timings` から取っている (プロンプトは両腕で同一)。このパッチ集はバッチ幅が 1 のときに
+最も効く。MTP では検証バッチが 5 トークン幅になり利得は +16.7% まで下がるので、
+`llama-bench tg` は本番ワークロードの利得を大きく見せる。`v0.6.0` のセットと比べても
+後退は無い: `llama-bench` は pp512 134.8 → 142.2 t/s (+5.5%、upstream の分)、tg64
+16.60 → 17.15 (+3.3%)、server+MTP は 19.5 → 19.8 t/s (`v0.6.0` 側は 19.96 と 19.07 で、
+これは同じ大きさのラン間ノイズ)。`v1.1.0` のセットは `test-backend-ops` でも
+無改変 `v1.1.0` と完全に一致する (状態の節を参照)。
+
+**これより下は `v1.1.0` より前の、より広い測定である。** 数字は各パッチのアイデアの
+価値として読み、現在のツリーの値として読まないこと。
 
 同じカードで無改変と比較した値である。1 行目と 2 行目はパッチ適用側と同じサーバオプション
 での無改変 `b10133` との比較、3 行目は無改変 `v0.4.0` との比較である (設定が違う理由は後述)。
@@ -105,6 +131,20 @@ decode 10.23 → 11.75 t/s、VRAM ピーク 14,971 → 14,393 MiB である。�
 で差は無い。このモデルの greedy 出力は `v0.5.0` のパッチ集とビット一致しない (3 プロンプト中 2 つが
 約 30 トークンで分岐する)。upstream の k-pool が 44 を置き換えたためである。
 
+**`v1.1.0` へのリベースは、stock `v1.1.0` と `v0.6.0` セットの両方を基準に測った**
+(3 行目の 27B、Q4_K_XL、全層 GPU、`-fa 1`、アーム交互、各実行前 42 °C 以下、4 ラウンドで
+初回は破棄)。`llama-bench -p 512 -n 64 -r 3` は prefill 142.2 t/s で両ビルド同じ (0.0%)、
+decode は **12.77 → 17.15 t/s (+34.3%)**。同じ decode を投機デコード無しで `llama-server`
+越しに測ると (`--spec-type none`、256 トークン、temperature 0) **12.63 → 17.11 t/s
+(+35.5%)**。MTP あり (`--spec-type draft-mtp --spec-draft-n-max 4
+--spec-draft-p-min 0.75`、検証バッチが 5 トークン幅になる本番の形) では
+**16.99 → 19.83 t/s (+16.7%)** — このパッチ集はバッチ幅が 1 のときに最も効くので、
+このワークロードでは `llama-bench` のほうが利得を大きく見せる。`v0.6.0` のパッチ集と比べても
+後退は無い: `llama-bench` は pp512 134.8 → 142.2 (+5.5%、upstream の分) と tg64
+16.60 → 17.15 (+3.3%)、server+MTP は 19.5 → 19.8 t/s (`v0.6.0` 側は 19.96 と 19.07 で、
+これは同じ大きさのラン間ノイズ)。固定テキストの perplexity は浮動小数点誤差の範囲で不変
+(パッチ 8.0864 / stock 8.0938、最初のチャンクは一致)。
+
 **どちらもパッチ 29 / 30 より前の測定である。** dense のほうは Q4_1/Q5_1 だけなので
 影響を受けない。MoE のほうはバイトの 31.7% が IQ3_XXS、47.9% が IQ2_XS で、別々の
 2 周 A/B でパッチ 29 から 1% ほど、パッチ 30 から 1.5% 伸びるので、上の値はわずかに
@@ -132,7 +172,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 
 ## 状態
 
-- 43 本すべてを llama.cpp **`v0.6.0`** に対して生成しており、**fuzz 0・オフセット 0**
+- 36 本すべてを llama.cpp **`v1.1.0`** に対して生成しており、**fuzz 0・オフセット 0**
   で適用できる (`nix flake check` がこの両方と、`nix/patches.nix` の順序付きリストが
   `patches/` の中身と一致することを検証する)。`v0.5.0` へのリベースで 43 `fuse-hc-combine`
   を削除した。upstream 自身の hyper-connection 用 op で不要になったためである。
@@ -143,6 +183,16 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
   `LLAMA_QWEN4EXP_HC_FOLD=1` が要る。`v0.5.0` ではオフロードした疎 attention MoE を ctx 262,144 /
   ubatch 6144 で 16 GiB のカードに載せるのに `GGML_SCHED_SPLIT_INPUTS_CAP=1` (47) が要った。
   `v0.6.0` のこのパッチ集ではどちらでも載り、47 は計算バッファを 3,402 → 1,976 MiB にする
+- `v1.1.0` へのリベースでは、upstream が同じ改善を取り込んだ 6 本を削除した。08 (sm_60 の
+  `MUL_MAT_ID` は upstream でも常に MMVQ)、17 (`RMS_NORM` のベクトル化経路が行をレジスタに保持)、
+  32 (次スプリットの入力先読み)、39 (環境変数で有効にする GDN の調整。カーネルの warp 構成が
+  変わったため作り直しが必要)、42 (upstream が `1/hc` を hyper-connection の重みに畳み込む)、
+  46 (upstream の `llama_moe_cache`)。45 `qwen4exp-qsa-sparse-gather` は `v1.1.0` 版がまだ無く、
+  セットに含めていない。リベース版は stock `v1.1.0` と `v0.6.0` セットの両方に対して計測済み
+  (下の段落): decode がもっとも効くところで (`llama-bench` +34.3%、MTP 込みの end-to-end
+  で +16.7%)、prefill は変わらない。ただし**パッチ単体**の下の数値はすべて `v1.1.0` 以前に
+  測ったもので、upstream が MMVQ のテーブル、RMS_NORM、GDN、top-k、スケジューラを書き換えて
+  いるため、単体では「明らかに壊れていない」であって「以前と同じ価値がある」ではない
 - upstream には未提出。明快な候補が 2 本ある。11 `penalties-direct` と
   21 `sched-reset-lazy` はアーキテクチャ非依存で、出力はビット一致、扱えない入力では
   元の経路にフォールバックする。28 `top-k-partial` は代わりに CUDA 専用で、`__shfl_xor_sync`
@@ -152,6 +202,11 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
   (`ncols = 1024` 超では radix top-k、以下ではフルソート) をそのまま使わせている (詳細は
   [docs/patches.ja.md](docs/patches.ja.md))。出していないのは単に手が回っていないから
   にすぎない
+- `v1.1.0` に全パッチを当てて P100 (CUDA 12.2, sm_60) で `test-backend-ops` を回すと、
+  下の upstream 由来の中断ケース群を除いてパッチ適用 **21,747/21,747**、無改変 `v1.1.0` も
+  21,747/21,747 で一致した。`-o FLASH_ATTN_EXT` に `GGML_CUDA_FA_F16_KV_CHUNK=256`
+  (31 が追加するチャンク経路) を付けてもエラー 0、両バックエンドとも通る。リベース版の
+  スループットは上の段落にまとめた
 - `v0.6.0` に全パッチを当てて P100 で `test-backend-ops` を回すと、フルスイートは無改変・パッチ適用の
   どちらのビルドでも、q4_0・q8_0 以外の量子化型のストライド付き (`k_v` ≥ 1) `MUL_MAT` で upstream の
   アサーション (`convert_func`) により中断するため、そのケース群を丸ごと除外して回した
@@ -201,7 +256,6 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 04 | `concat-non-cont-flat` | CUDA | カーネル 18.0 → 4.7 µs |
 | 05 | `mmvf-f32-pascal` | pre-Turing | +3.7〜4.3% |
 | 07 | `mmvq-moe-rows-sm60` | all archs | decode +1.9% |
-| 08 | `mmvq-mmid-batch-sm60` | pre-Volta | +2.2% |
 | 09 | `mmvq-nwarps-small-k-sm60` | pre-Turing | MoE decode +1.29% |
 | 10 | `mmvq-q8-1-activation-cache` | CUDA | +1.17% / +0.88%、この形では約 0.5% 少ない |
 | 11 | `penalties-direct` | host | +5.3% |
@@ -210,7 +264,6 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 14 | `getrows-narrow-rows` | CUDA | 278 µs → 無視できる量 |
 | 15 | `mtp-draft-vocab` | model | 被覆率次第で +8.3% 〜 −17.4% |
 | 16 | `cpy-fastdiv` | CUDA | カーネル −56%、+0.82% |
-| 17 | `norm-register-cache` | CUDA | +0.71% / +0.95% |
 | 18 | `fuse-sibling-nodes` | CUDA | +1.06% |
 | 19 | `fuse-pre-add-rms-norm` | CUDA | +0.70%、**既定オフ**（`GGML_CUDA_FUSE_PRE_ADD=1`で有効化、詳細はdocs参照） |
 | 20 | `fuse-add-unary-mul` | CUDA (delta-net) | +0.72%、**既定オフ**（`GGML_CUDA_FUSE_ADD_UNARY_MUL=1`で有効化、詳細はdocs参照） |
@@ -225,19 +278,14 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 29 | `mmvq-iq3xxs-grid-smem` | CUDA | decode +3.1〜7.6% (dense)、出力ビット一致 |
 | 30 | `mmvq-ksigns-smem` | CUDA | decode +0.2〜1.8%、カーネル IQ3_XXS −9.3%、出力ビット一致 |
 | 31 | `fattn-f16-kv-chunk` | pre-Turing | ctx 262,144 で計算バッファ −960 MiB (1,152 → 192)、decode 不変 |
-| 32 | `sched-split-prefetch` | host | expert を offload した MoE で decode −9.5〜10.5%、**既定オフ** (`LLAMA_SCHED_PREFETCH=1`) |
 | 33 | `sched-weight-prefetch` | host | prefill −4.6〜6.6%、ctx 262,144 のピーク −1,222 MiB、**既定オフ** (`LLAMA_SCHED_WPF=<MiB>`) |
-| 34 | `mul-mat-id-negative-ids` | host | 46 の前提。単独では効果なし |
+| 34 | `mul-mat-id-negative-ids` | host | 負の id は「エキスパート無し」でゼロを書く (assert しない)。単独では効果なし |
 | 35 | `mmvq-mmid-batch-cap` | CUDA | expert キャッシュ常駐時に ubatch あたり −4〜11%、**既定オフ** (`LLAMA_MMVQ_MMID_MAX=<n>`) |
 | 36 | `mmvq-chunk-large-batch` | CUDA | 投機バッチ後のプール −1,166 MiB、**既定オフ** (`GGML_CUDA_MMVQ_CHUNK_MIN_MIB=<MiB>`) |
 | 37 | `getrows-narrow-batched` | CUDA | prefill −9.4%、出力ビット一致、**既定オフ** (`GGML_CUDA_GETROWS_FLAT_MAX=<n>`) |
 | 38 | `getrows-q4-0-block` | CUDA | prefill −10.1%、出力ビット一致、**既定オフ** (`GGML_CUDA_GETROWS_Q4_0_BLK=1`) |
-| 39 | `gdn-lanes-per-column` | CUDA (delta-net) | prefill −4.3%、decode は不変 (32 トークン以上で発火)、**既定オフ** (`GGML_GDN_LPC=16`) |
 | 40 | `mmq-iq4-nl-threads` | no DP4A | IQ4_NL の MoE down 射影で +3〜4%、出力ビット一致 |
 | 41 | `top-k-radix-select` | CUDA | k = 2,051 で 133 → 74.8 µs、decode −2.3% (`v0.6.0` より前に測定)、**既定オフ** (`GGML_CUDA_TOP_K_SELECT=1`) |
-| 42 | `qwen4exp-hc-exact` | model | 既定で出力ビット一致。元の 3 点のパッチで decode −1%、以後は取り直していない。重みの畳み込みは**既定オフ** (`LLAMA_QWEN4EXP_HC_FOLD=1`) で、decode の経路ではビット一致 |
-| 45 | `qwen4exp-qsa-sparse-gather` | model | ctx 262,144 / ubatch 6144、47 併用で計算バッファ 12,910 → 1,976 MiB (密経路は 16 GB に載らない)。`LLAMA_QSA_PAD=1` で prefill −7.0% (`v0.5.0` で測定)。出力は変わる |
-| 46 | `qwen4exp-moe-expert-cache` | model | 60 スロットで 40k decode 51.0 ms/token (48 スロットでは 55.2)、**既定オフ** (`LLAMA_MOE_CACHE=<slots>`) |
 | 47 | `sched-split-inputs-cap` | host | ctx 262,144 / ubatch 6144 の計算バッファ 3,402 → 1,976 MiB、**既定オフ** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
 
 19・20 は既定オフである。表中の数値はそれぞれ単独で dense モデルを対象に測ったもので、
@@ -245,6 +293,10 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 だけを切り替えた実測、80.82 → 82.73 t/s、プロンプト処理は不変)。これは既定オフにすることで
 失う量の上限だが、`docs/patches.ja.md` が MoE で非決定的になると記している構成そのもので
 測った値でもある。実際に使える速度とみなす前に、同ドキュメントの注意書きを読むこと。
+
+`v1.1.0` で削除 (upstream が追い付いた): 08、17、32、39、42、46。
+45 はまだセットに入っていない — upstream の QSA/k-pool が変わったので、その上に
+gather を書き直す必要がある。
 
 適用範囲タグの定義、詳細、停止スイッチ、棄却した代案は
 **[docs/patches.ja.md](docs/patches.ja.md)** を参照。
@@ -255,7 +307,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 
 ```nix
 {
-  inputs.llama-cpp-p100-patches.url = "github:shinbunbun/llama-cpp-p100-patches";
+  inputs.llama-cpp-p100-patches.url = "github:peruginia/llama-cpp-p100-patches";
 }
 ```
 
@@ -267,7 +319,7 @@ llama-cpp-patched = pkgs.llama-cpp.overrideAttrs (old: {
 });
 ```
 
-あるいは overlay を使う。ただし**最後に**適用し、`v0.6.0` の無改変ツリーに当てること。
+あるいは overlay を使う。ただし**最後に**適用し、`v1.1.0` の無改変ツリーに当てること。
 fuzz 0 のパッチは、同じ行を先に書き換えたものがあると reject される:
 
 ```nix
@@ -285,7 +337,7 @@ sm_60 のコードが残らず、実行時に *"named symbol not found"* で落�
 ### Nix 以外
 
 ```console
-$ git clone --branch v0.6.0 https://github.com/ggml-org/llama.cpp
+$ git clone --branch v1.1.0 https://github.com/ggml-org/llama.cpp
 $ cd llama.cpp
 $ for p in ../llama-cpp-p100-patches/patches/*.patch; do
     patch -p1 -F0 < "$p" || { echo "FAILED: $p"; break; }
@@ -318,7 +370,8 @@ $ for p in ../llama-cpp-p100-patches/patches/*.patch; do
 
 ## 測定環境
 
-- Tesla P100-PCIE-16GB (GP100, sm_60)、CUDA 12.9、ドライバ 580.x
+- Tesla P100-PCIE-16GB (GP100, sm_60)、CUDA 12.9、ドライバ 580.x。`v1.1.0` の
+  リベース値のみ CUDA 12.2・ドライバ 580.178.04、P100 2 枚 (既定のレイヤ分割)
 - Qwen3.5 9B dense と Qwen3.6 35B-A3B (256 expert、アクティブ 8、41 層)。重みは
   Q4_1 / Q5_1 / IQ 系
 - MTP による投機デコードを使うので、ホットパスは幅 5 の検証バッチになる

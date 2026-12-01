@@ -9,7 +9,7 @@
 {
   # Keep in sync with inputs.llama-cpp-src.url in flake.nix -- flake inputs must
   # be literals, so the tag cannot be shared between the two.
-  llamaCppTag = "v0.6.0";
+  llamaCppTag = "v1.1.0";
 
   patches = [
     ../patches/01-vmad-dp4a-sm60.patch
@@ -17,7 +17,6 @@
     ../patches/04-concat-non-cont-flat.patch
     ../patches/05-mmvf-f32-pascal.patch
     ../patches/07-mmvq-moe-rows-sm60.patch
-    ../patches/08-mmvq-mmid-batch-sm60.patch
     ../patches/09-mmvq-nwarps-small-k-sm60.patch
     ../patches/10-mmvq-q8-1-activation-cache.patch
     ../patches/11-penalties-direct.patch
@@ -26,7 +25,6 @@
     ../patches/14-getrows-narrow-rows.patch
     ../patches/15-mtp-draft-vocab.patch
     ../patches/16-cpy-fastdiv.patch
-    ../patches/17-norm-register-cache.patch
     ../patches/18-fuse-sibling-nodes.patch
     ../patches/19-fuse-pre-add-rms-norm.patch
     ../patches/20-fuse-add-unary-mul.patch
@@ -41,19 +39,14 @@
     ../patches/29-mmvq-iq3xxs-grid-smem.patch
     ../patches/30-mmvq-ksigns-smem.patch
     ../patches/31-fattn-f16-kv-chunk.patch
-    ../patches/32-sched-split-prefetch.patch
     ../patches/33-sched-weight-prefetch.patch
     ../patches/34-mul-mat-id-negative-ids.patch
     ../patches/35-mmvq-mmid-batch-cap.patch
     ../patches/36-mmvq-chunk-large-batch.patch
     ../patches/37-getrows-narrow-batched.patch
     ../patches/38-getrows-q4-0-block.patch
-    ../patches/39-gdn-lanes-per-column.patch
     ../patches/40-mmq-iq4-nl-threads.patch
     ../patches/41-top-k-radix-select.patch
-    ../patches/42-qwen4exp-hc-exact.patch
-    ../patches/45-qwen4exp-qsa-sparse-gather.patch
-    ../patches/46-qwen4exp-moe-expert-cache.patch
     ../patches/47-sched-split-inputs-cap.patch
   ];
 }

@@ -2,11 +2,26 @@
 
 English: [patches.md](patches.md)
 
-43 本のパッチ。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
+36 本のパッチ。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
 **順序には意味がある。** 複数のパッチが同じファイルに触り、後のものが前のものの上に
-成り立っている。43 本すべてを llama.cpp `v0.6.0` に対して生成しており、fuzz 0・
+成り立っている。36 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
 オフセット 0 で適用できる（現在の `llamaCppTag` は [patches.nix](../nix/patches.nix)
 とトップレベル README を参照）。
+
+`v1.1.0` で削除したパッチ（いずれも upstream が同じ改善を取り込んだため）:
+
+- 08 `mmvq-mmid-batch-sm60`: sm_60 の `MUL_MAT_ID` が常に MMVQ になった (ggml-org/llama.cpp#27828)。
+- 17 `norm-register-cache`: `rms_norm_f32` のベクトル化経路が行をレジスタに保持するようになった
+  (`xs[vpt]`、#32500)。スカラー経路と `l2_norm` は未計測のため移植していない。
+- 32 `sched-split-prefetch`: スケジューラが次スプリットの入力を先読みするようになった
+  (`ggml_backend_sched_prefetch_inputs`)。
+- 39 `gdn-lanes-per-column`: 環境変数で有効化する調整用パッチ (`GGML_GDN_LPC`、既定 off) で、
+  upstream が warp のマッピング自体を書き換えた (`lanes_per_col`、chunked MMA)。再導出と再計測が必要。
+- 42 `qwen4exp-hc-exact`: upstream が `1/hc` を hyper-connection の重みに畳み込む処理を自前で持つ
+  (`hc_prescaled()` / `hc_prescaled_set`)。
+- 46 `qwen4exp-moe-expert-cache`: upstream が `llama_moe_cache` (`--moe-cache`) を実装した。
+- 45 `qwen4exp-qsa-sparse-gather` は `v1.1.0` 版がまだ無い。upstream の QSA/k-pool が変わったため
+  書き直しと再計測が必要で、現状セットには含めていない。
 
 パッチ 43 `fuse-hc-combine` は `v0.5.0` で削除した。upstream が hyper-connection 用の専用 op
 `GGML_OP_DSV4_HC_PRE` / `DSV4_HC_POST` を追加し、qwen4exp のグラフで既定有効にした (ggml-org/llama.cpp#28901)
@@ -95,7 +110,7 @@ Turing 以降と GCN は upstream の値のままである。
 なり、upstream の 2 はどこにも残らない。実測は sm_60 のみである。Turing 以降で使うなら、
 測るか元に戻すこと。
 
-### 08 · `mmvq-mmid-batch-sm60` — `pre-Volta`
+### 08 · `mmvq-mmid-batch-sm60` — `pre-Volta` — **`v1.1.0` で削除**
 
 量子化された `MUL_MAT_ID` を融合 MoE matvec に回す条件の表は `cc < VOLTA` で一括して
 いるため、sm_60 と sm_61 が同じ扱いになる。この 2 つは「上限を超えたときのフォールバック先が
@@ -276,7 +291,7 @@ expert が誤って一致してしまい、後の expert が**前の expert の�
 
 **1 呼び出しあたり 11.26 → 4.96 µs (−56%)**、end-to-end +0.82%。
 
-### 17 · `norm-register-cache` — `CUDA`
+### 17 · `norm-register-cache` — `CUDA` — **`v1.1.0` で削除**
 
 `rms_norm_f32` / `l2_norm_f32` は `x` を 2 回読む (二乗和の計算とスケールの適用)。単トークンの
 decode では `grid = (1,1)`、つまり 56 SM のうち 1 個しか使わず、1 発 7.79 µs、decode の
@@ -757,7 +772,7 @@ GP100 には 64bit の除算器が無い)。
 
 ---
 
-### 39 · `gdn-lanes-per-column` — `CUDA`
+### 39 · `gdn-lanes-per-column` — `CUDA` — **`v1.1.0` で削除**
 
 gated delta-net のカーネルは状態の 1 列を warp 全体に広げるので、トークンごとに列
 あたり 1 回の warp リダクションを払う。列あたりのレーン数をテンプレート引数にして 16
@@ -895,7 +910,7 @@ MTP ありなら 1 リクエスト目、なしなら 2 リクエスト目)。pre
 
 ---
 
-### 32 · `sched-split-prefetch` — `host`
+### 32 · `sched-split-prefetch` — `host` — **`v1.1.0` で削除**
 
 GPU と CPU の分割が交互に並ぶグラフでは、CPU 分割のあいだ GPU が遊ぶ。しかし**直前の
 GPU 分割のうち、その CPU 分割が必要としない部分**がある。この変更は GPU 分割を「次の
@@ -1057,7 +1072,7 @@ decode −52% である。無改変もこのカードでこの文脈長を開け
 長文脈精度は同じ区間で 59/78 → 62/78 である (26 問 × 3 深さ、McNemar は全比較で
 p = 1.000)。これは開発中の測定で、リリースしたビルドで取り直したものではない。
 
-### 42 · `qwen4exp-hc-exact` — `model`
+### 42 · `qwen4exp-hc-exact` — `model` — **`v1.1.0` で削除**
 
 このモデルでは hyper-connections が decode の GPU 時間の約 23% を占める（層あたり
 低ランク行列積 4 本と要素演算の糊）。残る変更は 2 点である。
@@ -1092,7 +1107,7 @@ MTP グラフでは、畳み込みをそのグラフの構築時にも適用し�
 既定で有効で停止スイッチは無い。ビット一致の根拠は、この節の冒頭にあるパッチ集全体の
 比較であって、このパッチ単独の確認ではない。
 
-### 45 · `qwen4exp-qsa-sparse-gather` — `model`
+### 45 · `qwen4exp-qsa-sparse-gather` — `model` — **`v1.1.0` セットには未収録**
 
 上流は k-pool でセルを選ぶが、選択結果を `n_kv` 幅のマスクに書き込み、キャッシュ全体に
 密な flash attention を回している。この変更は選ばれたセルの
@@ -1138,7 +1153,7 @@ flash attention にタイルカーネルではなくベクトルカーネルを�
 チャンクの出力は 2 分木の concat でつなぐ。左結合の連鎖だと、各段でそれまでの全チャンクを
 コピーし直すためである。この木を選んでいた `LLAMA_QSA_TREE_CONCAT` は効果がなくなった。
 
-### 46 · `qwen4exp-moe-expert-cache` — `model`
+### 46 · `qwen4exp-moe-expert-cache` — `model` — **`v1.1.0` で削除**
 
 48 層 × 512 expert のルーティング重みは 16 GiB のカードに載らないので、
 `--n-cpu-moe 48` で CPU 計算にする。この変更は、そのうち最近使われたものを GPU に

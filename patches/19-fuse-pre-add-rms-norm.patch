@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index abe682727..fa5286538 100644
+index 6684528c8..d592ad9c5 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1448,11 +1448,6 @@ struct ggml_backend_cuda_context {
+@@ -1492,11 +1492,6 @@ struct ggml_backend_cuda_context {
          q8_1_cache_clear();
      }
  
@@ -14,11 +14,11 @@ index abe682727..fa5286538 100644
      cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index feb1aab2d..26adfcf8c 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4645,6 +4645,73 @@ static int ggml_cuda_collect_same_op(ggml_cgraph * cgraph, int i, ggml_op op, in
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 6168b7bdb..7dcde3217 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2074,6 +2074,73 @@ static int ggml_cuda_collect_same_op(ggml_cgraph * cgraph, int i, ggml_op op, in
      return n;
  }
  
@@ -89,10 +89,10 @@ index feb1aab2d..26adfcf8c 100644
 +    return true;
 +}
 +
- // try and fuse nodes and return the number of nodes to skip
- static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
- 
-@@ -4736,6 +4803,44 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+@@ -2187,6 +2254,44 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          }
      }
  
@@ -134,11 +134,11 @@ index feb1aab2d..26adfcf8c 100644
 +        }
 +    }
 +
-     if (node->op == GGML_OP_L2_NORM) {
-         static bool disable_l2 = getenv("GGML_CUDA_DISABLE_FUSE_L2_NORM") != nullptr &&
-                                  std::atoi(getenv("GGML_CUDA_DISABLE_FUSE_L2_NORM"));
+     //topk-moe
+     if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
+             cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index 6f82b63ae..2b4442acf 100644
+index 6bbc5feee..0de3c6077 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
 @@ -123,7 +123,7 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
@@ -235,7 +235,115 @@ index 6f82b63ae..2b4442acf 100644
                      if constexpr (do_multiply && do_add) {
                          const int mul_col = fastmodulo(col, mul_ncols_packed);
                          const int add_col = fastmodulo(col, add_ncols_packed);
-@@ -585,15 +620,16 @@ static void group_norm_f32_cuda(
+@@ -399,52 +434,6 @@ static __global__ void l2_norm_f32(
+     }
+ }
+ 
+-// l2_norm with an optional per-column weight before it and SCALE (+ an optional MUL by a per-channel/sample factor) after it,
+-// with the reduction of l2_norm_f32
+-template <int block_size, bool has_w, bool has_f>
+-static __global__ void l2_clip_f32(
+-        const float * x, const float * w, const float * f, float * dst, const int ncols, const int nchannels, const int nsamples,
+-        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+-        const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
+-        const int64_t f_stride_channel, const int64_t f_stride_sample, const float eps, const float scale, const float bias) {
+-    ggml_cuda_pdl_lc();
+-    const int nrows = gridDim.x;
+-    const int row   = blockIdx.x;
+-    const int tid   = threadIdx.x;
+-
+-    extern __shared__ float s_sum[];
+-
+-    ggml_cuda_pdl_sync();
+-
+-    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+-        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+-            const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
+-            const float * wc   = has_w ? w + sample*w_stride_sample + channel*w_stride_channel + row*w_stride_row : nullptr;
+-            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
+-
+-            float tmp = 0.0f;
+-
+-            for (int col = tid; col < ncols; col += block_size) {
+-                const float xi = has_w ? xc[col]*wc[col] : xc[col];
+-                tmp += xi * xi;
+-            }
+-
+-            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+-
+-            const float l2 = rsqrtf(fmaxf(tmp, eps * eps));
+-            const float fc = has_f ? f[sample*f_stride_sample + channel*f_stride_channel] : 1.0f;
+-
+-            for (int col = tid; col < ncols; col += block_size) {
+-                const float xi = has_w ? xc[col]*wc[col] : xc[col];
+-                const float yi = scale*(l2*xi) + bias;
+-                dstc[col] = has_f ? yi*fc : yi;
+-            }
+-
+-            if constexpr (block_size > WARP_SIZE) {
+-                __syncthreads();
+-            }
+-        }
+-    }
+ // Merge a run of identically shaped l2_norm calls into a single launch.
+ // Qwen3.5's linear-attention layers call l2_norm back to back on two views of the same tensor
+ // (q_conv / k_conv).  Measured on a P100 each call takes 2.26 us while doing only 16 blocks x 32
+@@ -586,6 +575,54 @@ bool ggml_cuda_l2_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor ** nod
+     return true;
+ }
+ 
++// l2_norm with an optional per-column weight before it and SCALE (+ an optional MUL by a per-channel/sample factor) after it,
++// with the reduction of l2_norm_f32
++template <int block_size, bool has_w, bool has_f>
++static __global__ void l2_clip_f32(
++        const float * x, const float * w, const float * f, float * dst, const int ncols, const int nchannels, const int nsamples,
++        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
++        const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
++        const int64_t f_stride_channel, const int64_t f_stride_sample, const float eps, const float scale, const float bias) {
++    ggml_cuda_pdl_lc();
++    const int nrows = gridDim.x;
++    const int row   = blockIdx.x;
++    const int tid   = threadIdx.x;
++
++    extern __shared__ float s_sum[];
++
++    ggml_cuda_pdl_sync();
++
++    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
++        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
++            const float * xc   = x   + sample*stride_sample + channel*stride_channel + row*stride_row;
++            const float * wc   = has_w ? w + sample*w_stride_sample + channel*w_stride_channel + row*w_stride_row : nullptr;
++            float       * dstc = dst + ((sample*nchannels + channel)*nrows + row)*ncols;
++
++            float tmp = 0.0f;
++
++            for (int col = tid; col < ncols; col += block_size) {
++                const float xi = has_w ? xc[col]*wc[col] : xc[col];
++                tmp += xi * xi;
++            }
++
++            tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
++
++            const float l2 = rsqrtf(fmaxf(tmp, eps * eps));
++            const float fc = has_f ? f[sample*f_stride_sample + channel*f_stride_channel] : 1.0f;
++
++            for (int col = tid; col < ncols; col += block_size) {
++                const float xi = has_w ? xc[col]*wc[col] : xc[col];
++                const float yi = scale*(l2*xi) + bias;
++                dstc[col] = has_f ? yi*fc : yi;
++            }
++
++            if constexpr (block_size > WARP_SIZE) {
++                __syncthreads();
++            }
++        }
++    }
++}
++
+ template <bool do_multiply = false, bool do_add = false>
+ static void norm_f32_cuda(const float * x,
+                           float *       dst,
+@@ -631,15 +668,16 @@ static void group_norm_f32_cuda(
      do { \
          const dim3 block_dims(BLOCK_SIZE, 1, 1); \
          const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
@@ -255,7 +363,7 @@ index 6f82b63ae..2b4442acf 100644
  static void rms_norm_f32_dispatch(
          const dim3     blocks_num,
          const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
-@@ -602,9 +638,11 @@ static void rms_norm_f32_dispatch(
+@@ -648,9 +686,11 @@ static void rms_norm_f32_dispatch(
          const uint3    mul_ncols_packed, const uint3 mul_nrows_packed, const uint3 mul_nchannels_packed, const uint3 mul_nsamples_packed,
          const ggml_tensor * add_t, const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
          const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
@@ -268,7 +376,7 @@ index 6f82b63ae..2b4442acf 100644
  
      const T     * x   = (const T *) x_t->data;
      const float * mul = mul_t ? (const float *) mul_t->data : nullptr;
-@@ -621,6 +659,9 @@ static void rms_norm_f32_dispatch(
+@@ -667,6 +707,9 @@ static void rms_norm_f32_dispatch(
          vec = vec && add_ncols_packed.z == (uint32_t) ncols
              && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
      }
@@ -278,7 +386,7 @@ index 6f82b63ae..2b4442acf 100644
  
      const int n4 = ncols / 4;
      if (vec) {
-@@ -687,9 +728,13 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
+@@ -733,9 +776,13 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                    const uint32_t add_nchannels,
                                    const uint32_t add_nsamples,
                                    const float    eps,
@@ -293,7 +401,7 @@ index 6f82b63ae..2b4442acf 100644
          rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
          return;
      }
-@@ -700,11 +745,27 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
+@@ -746,11 +793,27 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
      const uint3 zero_packed          = make_uint3(0, 0, 0);
  
      if (add_t == nullptr) {
@@ -326,7 +434,7 @@ index 6f82b63ae..2b4442acf 100644
      } else {
          const uint3 add_ncols_packed     = init_fastdiv_values(add_ncols);
          const uint3 add_nrows_packed     = init_fastdiv_values(add_nrows);
-@@ -927,6 +988,66 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -1038,6 +1101,66 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor *
      });
  }
  
@@ -394,7 +502,7 @@ index 6f82b63ae..2b4442acf 100644
                                       ggml_tensor *               dst,
                                       ggml_tensor *               mul_tensor,
 diff --git a/ggml/src/ggml-cuda/norm.cuh b/ggml/src/ggml-cuda/norm.cuh
-index 373abb162..28f838d48 100644
+index 1d25202c1..63aaa10b2 100644
 --- a/ggml/src/ggml-cuda/norm.cuh
 +++ b/ggml/src/ggml-cuda/norm.cuh
 @@ -18,6 +18,11 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,

@@ -9,12 +9,11 @@
 {
   # Keep in sync with inputs.llama-cpp-src.url in flake.nix -- flake inputs must
   # be literals, so the tag cannot be shared between the two.
-  llamaCppTag = "v1.1.0";
+  llamaCppTag = "v1.1.1";
 
   patches = [
     ../patches/01-vmad-dp4a-sm60.patch
     ../patches/02-mmvq-rows-per-block-sm60.patch
-    ../patches/04-concat-non-cont-flat.patch
     ../patches/05-mmvf-f32-pascal.patch
     ../patches/07-mmvq-moe-rows-sm60.patch
     ../patches/09-mmvq-nwarps-small-k-sm60.patch

@@ -2,13 +2,16 @@
 
 English: [patches.md](patches.md)
 
-36 本のパッチ。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
+35 本のパッチ。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
 **順序には意味がある。** 複数のパッチが同じファイルに触り、後のものが前のものの上に
-成り立っている。36 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
+成り立っている。35 本すべてを llama.cpp `v1.1.1` に対して生成しており、fuzz 0・
 オフセット 0 で適用できる（現在の `llamaCppTag` は [patches.nix](../nix/patches.nix)
 とトップレベル README を参照）。
 
-`v1.1.0` で削除したパッチ（いずれも upstream が同じ改善を取り込んだため）:
+`v1.1.0` / `v1.1.1` で削除したパッチ（いずれも upstream が同じ改善を取り込んだため）:
+
+- 04 `concat-non-cont-flat`: upstream が small-`ne0` の非連続 CONCAT 用の flat 1D カーネルを
+  実装した (ggml-org/llama.cpp#33389)。
 
 - 08 `mmvq-mmid-batch-sm60`: sm_60 の `MUL_MAT_ID` が常に MMVQ になった (ggml-org/llama.cpp#27828)。
 - 17 `norm-register-cache`: `rms_norm_f32` のベクトル化経路が行をレジスタに保持するようになった
@@ -235,7 +238,7 @@ Blackwell、CDNA、RDNA) は触っていない。どの表を使うかは `ggml_
 
 ## アーキテクチャ非依存の CUDA
 
-### 04 · `concat-non-cont-flat` — `CUDA`
+### 04 · `concat-non-cont-flat` — `CUDA` — **`v1.1.1` で削除**
 
 非連続 concat のカーネルは 1 ブロックを `(i1, i2, i3)` に割り当て、`i0` を `blockDim.x` で
 回すので、`min(ne0, 256)` 本しかスレッドが働かない。delta-net の conv 状態の concat は

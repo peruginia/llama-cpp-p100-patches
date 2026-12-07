@@ -1,12 +1,12 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 3549fbe32..de8b71ce8 100644
+index 5a4a6108b..0870cb798 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -650,10 +650,29 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+@@ -660,10 +660,30 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                  if (table_id == MMVQ_PARAMETERS_GB10) {
                      return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
                  }
--                return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
+-                return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
 +                // One output row per block re-reads the q8_1 activation row from L2 once per
 +                // output row.  On pre-Turing NVIDIA (measured on GP100/sm_60) MMVQ is limited by
 +                // those loads, not by DRAM bandwidth (32-34% of peak) or by instruction count,
@@ -14,11 +14,12 @@ index 3549fbe32..de8b71ce8 100644
 +                // 1 -> 46.9 / 2 -> 54.1 (+15.4%) / 4 -> 57.7 (+23.0%) / 8 -> 57.2 t/s.
 +                // Turing+ / GCN are not measured here and keep the upstream value.  This also
 +                // overrides upstream's mmvq_two_rows_ncols1() list on the generic table: that
-+                // list was tuned elsewhere and was not measured on sm_60.
++                // list was tuned elsewhere and was not measured on sm_60.  Pascal with DP4A
++                // (sm_61/62, upstream's own table) keeps its own values.
 +                if (table_id == MMVQ_PARAMETERS_GENERIC) {
 +                    return 4;
 +                }
-+                return table_id == MMVQ_PARAMETERS_RDNA1 && mmvq_two_rows_ncols1(type) ? 2 : 1;
++                return (table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
              case 2:
              case 3:
              case 4:

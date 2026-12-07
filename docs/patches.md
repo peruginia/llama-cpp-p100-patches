@@ -2,11 +2,15 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-36 patches, grouped by scope below; the application order is the file
+35 patches, grouped by scope below; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 36 are generated against llama.cpp `v1.1.0`, where they
+on earlier ones. All 35 are generated against llama.cpp `v1.1.1`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
+
+Patch 04 `concat-non-cont-flat` was deleted at `v1.1.1`. Upstream added a flat
+1D kernel for small-`ne0` non-contiguous CONCAT itself
+(ggml-org/llama.cpp#33389), which is what the patch did.
 
 Patch 08 `mmvq-mmid-batch-sm60` was deleted at `v1.1.0`. Upstream now always
 uses MMVQ for `MUL_MAT_ID` on sm_60 itself (ggml-org/llama.cpp#27828), which is
@@ -276,7 +280,7 @@ compiled only for a no-DP4A arch sends every card here.
 
 ## Architecture-independent CUDA
 
-### 04 · `concat-non-cont-flat` — `CUDA`
+### 04 · `concat-non-cont-flat` — `CUDA` — **deleted at `v1.1.1`**
 
 The non-contiguous concat kernel maps one block to each `(i1, i2, i3)` and
 loops `i0` over `blockDim.x`, so only `min(ne0, 256)` threads work. Delta-net's

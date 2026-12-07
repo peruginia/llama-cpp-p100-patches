@@ -1,6 +1,6 @@
 # llama-cpp-p100-patches
 
-[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 36 本 (`v1.1.0` 対応)。
+[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 35 本 (`v1.1.1` 対応)。
 **Tesla P100 (GP100, sm_60)** 上で開発し、実測した。
 
 English: [README.md](README.md)
@@ -14,7 +14,7 @@ $ nix build github:peruginia/llama-cpp-p100-patches#llama-cpp-sm60
 cuBLAS に落ちる一方で、このカードが本当に得意な命令は使われないままになる。
 名前に `sm60` が付くパッチは、この非対称性を突いたものである。
 
-**とはいえ、36 本のうち Pascal 世代以前に限定されているのは 7 本だけである。** もう 1 本は
+**とはいえ、35 本のうち Pascal 世代以前に限定されているのは 7 本だけである。** もう 1 本は
 アーキテクチャで分岐しない定数を変えるので、全 GPU に影響する。残る 34 本はハードウェアに
 依存しない。内訳はカーネル融合、添字計算の修正、ホスト側のサンプラー経路 2 本、
 スケジューラ 5 本、行全体のソートを避ける `top_k` 経路 2 本、仕事量に起動形状を合わせた
@@ -39,28 +39,27 @@ prefill が −58.8%** (431 → 177 秒)、**40k decode が −52%** (約 101 �
 
 ## 全体でどれだけ速くなるか
 
-**現在のセットは `v1.1.0` に対して生成しており、以下がそのツリー上での値である。**
+**現在のセットは `v1.1.1` に対して生成しており、以下がそのツリー上での値である。**
 Qwen3.8-27B UD-Q4_K_XL (`qwen35`、27.32 B パラメータ、16.44 GiB、全層 GPU、
 `-ngl 99 -fa 1`) を、このマシンの P100 2 枚 (レイヤ分割、CUDA 12.2、ドライバ
 580.178.04) で測った。両腕を交互に測り、各実行前に 42 °C 以下まで冷まし、4 ラウンドで
 初回は破棄している。
 
-| ワークロード | 無改変 `v1.1.0` | パッチ `v1.1.0` | |
+| ワークロード | 無改変 `v1.1.1` | パッチ `v1.1.1` | |
 |---|---:|---:|---:|
-| `llama-bench -p 512 -n 64 -r 3`、pp512 | 142.2 t/s | 142.2 t/s | 0.0% |
-| `llama-bench -p 512 -n 64 -r 3`、tg64 | 12.77 t/s | **17.15 t/s** | **+34.3%** |
-| `llama-server`、投機なし、decode | 12.63 t/s | **17.11 t/s** | **+35.5%** |
-| `llama-server` + MTP (`draft-mtp`、n-max 4、p-min 0.75) | 16.99 t/s | **19.83 t/s** | **+16.7%** |
-| perplexity、固定テキスト | 8.0938 | 8.0864 | 変化なし (浮動小数点のノイズ) |
+| `llama-bench -p 512 -n 64 -r 3`、pp512 | 142.3 t/s | 142.3 t/s | 0.0% |
+| `llama-bench -p 512 -n 64 -r 3`、tg64 | 12.98 t/s | **17.40 t/s** | **+34.0%** |
+| `llama-server`、投機なし、decode | 12.95 t/s | **17.37 t/s** | **+34.1%** |
+| `llama-server` + MTP (`draft-mtp`、n-max 4、p-min 0.75) | 17.00 t/s | **20.24 t/s** | **+19.0%** |
 
 サーバの行は temperature 0 で 256 トークン生成したときの値で、サーバ自身が返す
-`timings` から取っている (プロンプトは両腕で同一)。このパッチ集はバッチ幅が 1 のときに
-最も効く。MTP では検証バッチが 5 トークン幅になり利得は +16.7% まで下がるので、
-`llama-bench tg` は本番ワークロードの利得を大きく見せる。`v0.6.0` のセットと比べても
-後退は無い: `llama-bench` は pp512 134.8 → 142.2 t/s (+5.5%、upstream の分)、tg64
-16.60 → 17.15 (+3.3%)、server+MTP は 19.5 → 19.8 t/s (`v0.6.0` 側は 19.96 と 19.07 で、
-これは同じ大きさのラン間ノイズ)。`v1.1.0` のセットは `test-backend-ops` でも
-無改変 `v1.1.0` と完全に一致する (状態の節を参照)。
+`timings` から取っている (プロンプトは両腕で同一; 無改変側の MTP は 17.19 と 16.80 の平均)。
+このパッチ集はバッチ幅が 1 のときに最も効く。MTP では検証バッチが 5 トークン幅になり
+利得は +19.0% まで下がるので、`llama-bench tg` は本番ワークロードの利得を大きく見せる。
+`v0.6.0` のセットと比べても後退は無い: `llama-bench` は pp512 134.8 → 142.3 t/s
+(+5.6%、upstream の分)、tg64 16.60 → 17.40 (+4.8%)、server+MTP は 19.5 → 20.2 t/s。
+`v1.1.1` のセットは `test-backend-ops` でも無改変 `v1.1.1` と完全に一致する
+(22,036/22,036。状態の節を参照)。
 
 **これより下は `v1.1.0` より前の、より広い測定である。** 数字は各パッチのアイデアの
 価値として読み、現在のツリーの値として読まないこと。
@@ -172,7 +171,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 
 ## 状態
 
-- 36 本すべてを llama.cpp **`v1.1.0`** に対して生成しており、**fuzz 0・オフセット 0**
+- 35 本すべてを llama.cpp **`v1.1.1`** に対して生成しており、**fuzz 0・オフセット 0**
   で適用できる (`nix flake check` がこの両方と、`nix/patches.nix` の順序付きリストが
   `patches/` の中身と一致することを検証する)。`v0.5.0` へのリベースで 43 `fuse-hc-combine`
   を削除した。upstream 自身の hyper-connection 用 op で不要になったためである。
@@ -253,7 +252,6 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 |---:|---|---|---|
 | 01 | `vmad-dp4a-sm60` | sm_60 | decode +6.5〜6.8% |
 | 02 | `mmvq-rows-per-block-sm60` | pre-Turing | +23.0% (llama-bench tg32, Q4_0) |
-| 04 | `concat-non-cont-flat` | CUDA | カーネル 18.0 → 4.7 µs |
 | 05 | `mmvf-f32-pascal` | pre-Turing | +3.7〜4.3% |
 | 07 | `mmvq-moe-rows-sm60` | all archs | decode +1.9% |
 | 09 | `mmvq-nwarps-small-k-sm60` | pre-Turing | MoE decode +1.29% |
@@ -294,7 +292,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 失う量の上限だが、`docs/patches.ja.md` が MoE で非決定的になると記している構成そのもので
 測った値でもある。実際に使える速度とみなす前に、同ドキュメントの注意書きを読むこと。
 
-`v1.1.0` で削除 (upstream が追い付いた): 08、17、32、39、42、46。
+削除 (upstream が追い付いた): 04 (`v1.1.1`)、08、17、32、39、42、46 (`v1.1.0`)。
 45 はまだセットに入っていない — upstream の QSA/k-pool が変わったので、その上に
 gather を書き直す必要がある。
 
@@ -319,7 +317,7 @@ llama-cpp-patched = pkgs.llama-cpp.overrideAttrs (old: {
 });
 ```
 
-あるいは overlay を使う。ただし**最後に**適用し、`v1.1.0` の無改変ツリーに当てること。
+あるいは overlay を使う。ただし**最後に**適用し、`v1.1.1` の無改変ツリーに当てること。
 fuzz 0 のパッチは、同じ行を先に書き換えたものがあると reject される:
 
 ```nix
@@ -337,7 +335,7 @@ sm_60 のコードが残らず、実行時に *"named symbol not found"* で落�
 ### Nix 以外
 
 ```console
-$ git clone --branch v1.1.0 https://github.com/ggml-org/llama.cpp
+$ git clone --branch v1.1.1 https://github.com/ggml-org/llama.cpp
 $ cd llama.cpp
 $ for p in ../llama-cpp-p100-patches/patches/*.patch; do
     patch -p1 -F0 < "$p" || { echo "FAILED: $p"; break; }

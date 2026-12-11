@@ -1,6 +1,6 @@
 # llama-cpp-p100-patches
 
-35 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
+36 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
 generated against **`v1.1.1`** and developed and measured on a
 **Tesla P100 (GP100, sm_60)**.
 
@@ -15,8 +15,8 @@ has full-rate HFMA2 — so llama.cpp's quantized matmul paths fall back to
 emulation and cuBLAS, while the one instruction the card is genuinely good at
 goes unused. The patches named `sm60` exploit that asymmetry.
 
-**But only 7 of the 35 are gated to Pascal-era hardware.** One more changes an
-unconditional constant that every GPU sees. The remaining 27 are not
+**But only 7 of the 36 are gated to Pascal-era hardware.** One more changes an
+unconditional constant that every GPU sees. The remaining 28 are not
 hardware-scoped at all — kernel fusions, index-arithmetic fixes, two host-side
 sampler paths, five scheduler patches, two `top_k` paths that avoid sorting a
 whole row, gather kernels whose launch geometry matches the work, and two lookup
@@ -62,8 +62,22 @@ token wide: with MTP the verify batch is five wide and the gain drops to +19.0%,
 so `llama-bench tg` overstates what the production workload gets. Against the
 `v0.6.0` set, on the same model and board, the rebase is not a regression:
 `llama-bench` pp512 134.8 → 142.3 t/s (+5.6%, upstream's), tg64 16.60 → 17.40
-(+4.8%) and server+MTP 19.5 → 20.2 t/s. The `v1.1.1` set is also identical to
-stock `v1.1.1` in `test-backend-ops` — 22,036/22,036 both — see Status.
+(+4.8%) and server+MTP 19.5 → 20.2 t/s. The `v1.1.1` set also passes
+`test-backend-ops` with no failures on either P100, including the 216 `kv_rows`
+cases that stock skips on Pascal — see Status.
+
+**45 is worth the most at long context, where the dense path pays for the whole
+used cache.** On Qwen4-35B-A3B IQ4_XS (2xP100, q4_0 cache, one slot,
+`llama-server`, prompt processing / decode t/s): 19k 638/39.4 → 634/42.9 (prefill
+stays dense below ~40k of used context, where it is still faster), 67k
+487/27.9 → **541/39.9**, 134k 356/19.9 → **516/36.3**, 180k 302/16.7 →
+**500/33.0**. At 180k the sparse path reads about 2k cells per query where the
+dense one reads all 180k behind a mask; what it costs is the index load per row,
+which is why the kernel choice (tile for prompt processing, vec for decode)
+decides the win. `--spec-type draft-mtp` costs about 20% of prefill and half the
+decode at that depth, and more than one server slot keeps the dense prefill, so
+the number above is a `--parallel 1` number; both are measured in
+[docs/patches.md](docs/patches.md).
 
 **Everything below this point is the older, broader measurement**, taken before
 `v1.1.0` on the models in the table; read its numbers as the value of each patch
@@ -173,9 +187,12 @@ time and do not compose.
 
 ## Status
 
-- All 35 patches are generated against llama.cpp **`v1.1.1`**, where they
+- All 36 patches are generated against llama.cpp **`v1.1.1`**, where they
   apply at **zero fuzz and zero offset** (`nix flake check` verifies both, and
-  that the file list matches the ordered list in `nix/patches.nix`). The
+  that the file list matches the ordered list in `nix/patches.nix`). 45's
+  CUDA-side gate is checked by `test-backend-ops -o FLASH_ATTN_EXT`
+  (8,983/8,983, including all 216 `kv_rows` cases; opening the gate without the
+  shape restrictions fails 190 of them). The
   `v0.5.0` rebase deleted 43 `fuse-hc-combine`, which upstream's own
   hyper-connection ops made redundant, and the `v0.6.0` rebase deleted 44
   `qwen4exp-qsa-block-key-cache` (upstream now ships its own k-pool for this
@@ -192,8 +209,9 @@ time and do not compose.
   split's inputs), 39 (environment-gated GDN lane tuning; the kernel was
   reworked, so the knob no longer exists), 42 (upstream folds `1/hc` into the
   hyper-connection weights, `hc_prescaled`) and 46 (upstream ships
-  `llama_moe_cache`). 45 `qwen4exp-qsa-sparse-gather` is **not** in the set: a
-  `v1.1.0` version has to be rewritten on top of the new QSA/k-pool code.
+  `llama_moe_cache`). 45 `qwen4exp-qsa-sparse-gather` was **not** in the
+  `v1.1.0` set (a version had to be rewritten on top of the new QSA/k-pool
+  code); it returns at `v1.1.1` as 45 `qwen4exp-qsa-sparse-rows`.
   The rebase is measured against stock `v1.1.1` and against the `v0.6.0` set
   (see the paragraph above): decode is where the set is worth the most
   (+34.0% in `llama-bench`, +19.0% end to end with MTP), prefill is unchanged.
@@ -319,6 +337,7 @@ each was measured against the stack as it stood at the time.
 | 38 | `getrows-q4-0-block` | CUDA | −10.1% prefill, bit-identical, **off by default** (`GGML_CUDA_GETROWS_Q4_0_BLK=1`) |
 | 40 | `mmq-iq4-nl-threads` | no DP4A | +3–4% on an IQ4_NL MoE down projection, bit-identical |
 | 41 | `top-k-radix-select` | CUDA | 133 → 74.8 µs at k = 2,051, −2.3% decode (before `v0.6.0`), **off by default** (`GGML_CUDA_TOP_K_SELECT=1`) |
+| 45 | `qwen4exp-qsa-sparse-rows` | model | +66% prefill, +106% decode at 180k (Qwen4-35B-A3B, one slot); kernel picked by batch shape |
 | 47 | `sched-split-inputs-cap` | host | compute buffer at ctx 262,144 / ubatch 6144 3,402 → 1,976 MiB, **off by default** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
 
 Patches 19 and 20 are off by default. Their per-patch figures above were
@@ -332,8 +351,14 @@ throughput you can ship.
 
 Deleted because upstream caught up: 04 (at `v1.1.1`), 08, 17, 32, 39, 42 and 46
 (at `v1.1.0`).
-45 is not in the set yet — upstream's QSA/k-pool code changed and the gather has
-to be rewritten on top of it; see [docs/patches.md](docs/patches.md).
+
+45 is back at `v1.1.1` in a new form. It used to gather the selected cells with
+`get_rows`; it now hands them to flash attention as a row list, which upstream
+supports (`kv_rows`) but had gated to Turing. On Qwen4-35B-A3B at 180k that is
+**+66% prefill and +106% decode** with one slot, and the kernel that reads the
+list is chosen by batch shape — vec for decode, tile for prompt processing —
+because they win in opposite directions. It is on by default and only fires with
+flash attention and a single stream; see [docs/patches.md](docs/patches.md).
 
 Scope tags, details, kill switches and the rejected alternatives:
 **[docs/patches.md](docs/patches.md)**.

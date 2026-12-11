@@ -46,6 +46,7 @@
     ../patches/38-getrows-q4-0-block.patch
     ../patches/40-mmq-iq4-nl-threads.patch
     ../patches/41-top-k-radix-select.patch
+    ../patches/45-qwen4exp-qsa-sparse-rows.patch
     ../patches/47-sched-split-inputs-cap.patch
   ];
 }

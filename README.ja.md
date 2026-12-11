@@ -1,6 +1,6 @@
 # llama-cpp-p100-patches
 
-[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 35 本 (`v1.1.1` 対応)。
+[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 36 本 (`v1.1.1` 対応)。
 **Tesla P100 (GP100, sm_60)** 上で開発し、実測した。
 
 English: [README.md](README.md)
@@ -14,8 +14,8 @@ $ nix build github:peruginia/llama-cpp-p100-patches#llama-cpp-sm60
 cuBLAS に落ちる一方で、このカードが本当に得意な命令は使われないままになる。
 名前に `sm60` が付くパッチは、この非対称性を突いたものである。
 
-**とはいえ、35 本のうち Pascal 世代以前に限定されているのは 7 本だけである。** もう 1 本は
-アーキテクチャで分岐しない定数を変えるので、全 GPU に影響する。残る 34 本はハードウェアに
+**とはいえ、36 本のうち Pascal 世代以前に限定されているのは 7 本だけである。** もう 1 本は
+アーキテクチャで分岐しない定数を変えるので、全 GPU に影響する。残る 28 本はハードウェアに
 依存しない。内訳はカーネル融合、添字計算の修正、ホスト側のサンプラー経路 2 本、
 スケジューラ 5 本、行全体のソートを避ける `top_k` 経路 2 本、仕事量に起動形状を合わせた
 gather カーネル、そして参照テーブル 2 種の共有メモリ化である。ただしこのうち 6 本は
@@ -58,8 +58,19 @@ Qwen3.8-27B UD-Q4_K_XL (`qwen35`、27.32 B パラメータ、16.44 GiB、全層 
 利得は +19.0% まで下がるので、`llama-bench tg` は本番ワークロードの利得を大きく見せる。
 `v0.6.0` のセットと比べても後退は無い: `llama-bench` は pp512 134.8 → 142.3 t/s
 (+5.6%、upstream の分)、tg64 16.60 → 17.40 (+4.8%)、server+MTP は 19.5 → 20.2 t/s。
-`v1.1.1` のセットは `test-backend-ops` でも無改変 `v1.1.1` と完全に一致する
-(22,036/22,036。状態の節を参照)。
+`v1.1.1` のセットは `test-backend-ops` も 2 枚の P100 で失敗なしで通る。Pascal で
+無改変がスキップする `kv_rows` 216 ケースも含む (状態の節を参照)。
+
+**45 が最も効くのは長いコンテキストで、dense 経路が使用済みキャッシュ全体を読む場面である。**
+Qwen4-35B-A3B IQ4_XS (2xP100、q4_0 キャッシュ、1 スロット、`llama-server`、prompt 処理 /
+decode t/s): 19k 638/39.4 → 634/42.9 (使用済み 40k 未満では prefill は dense の方が速いので
+そのまま)、67k 487/27.9 → **541/39.9**、134k 356/19.9 → **516/36.3**、180k 302/16.7 →
+**500/33.0**。180k では sparse 経路がクエリあたり約 2k セルを読むのに対し、dense は
+マスク越しに 180k 全部を読む。コストは行ごとの添字ロードなので、カーネルの選択
+(prompt 処理は tile、decode は vec) が利得を決める。この深さでは `--spec-type draft-mtp` が
+prefill の約 20%、decode の半分を失わせ、スロットを 2 本以上にすると prefill は dense の
+ままになる。上の数値は `--parallel 1` のものである。どちらも
+[docs/patches.ja.md](docs/patches.ja.md) で実測している。
 
 **これより下は `v1.1.0` より前の、より広い測定である。** 数字は各パッチのアイデアの
 価値として読み、現在のツリーの値として読まないこと。
@@ -171,9 +182,11 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 
 ## 状態
 
-- 35 本すべてを llama.cpp **`v1.1.1`** に対して生成しており、**fuzz 0・オフセット 0**
+- 36 本すべてを llama.cpp **`v1.1.1`** に対して生成しており、**fuzz 0・オフセット 0**
   で適用できる (`nix flake check` がこの両方と、`nix/patches.nix` の順序付きリストが
-  `patches/` の中身と一致することを検証する)。`v0.5.0` へのリベースで 43 `fuse-hc-combine`
+  `patches/` の中身と一致することを検証する)。45 の CUDA 側ゲートは
+  `test-backend-ops -o FLASH_ATTN_EXT` で検証する (8,983/8,983。`kv_rows` 216 ケースを
+  含む。形状の制限なしでゲートを開くと 190 ケースが失敗する)。`v0.5.0` へのリベースで 43 `fuse-hc-combine`
   を削除した。upstream 自身の hyper-connection 用 op で不要になったためである。
   `v0.6.0` へのリベースでは 44 `qwen4exp-qsa-block-key-cache` (upstream がこのアーキテクチャ用に
   自前の k-pool を持つようになった) と 48 `fuse-rms-norm-scale` (upstream が `RMS_NORM` + `SCALE` を
@@ -187,7 +200,8 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
   32 (次スプリットの入力先読み)、39 (環境変数で有効にする GDN の調整。カーネルの warp 構成が
   変わったため作り直しが必要)、42 (upstream が `1/hc` を hyper-connection の重みに畳み込む)、
   46 (upstream の `llama_moe_cache`)。45 `qwen4exp-qsa-sparse-gather` は `v1.1.0` 版がまだ無く、
-  セットに含めていない。リベース版は stock `v1.1.0` と `v0.6.0` セットの両方に対して計測済み
+  セットに含めていない (その `v1.1.1` 版が 45 `qwen4exp-qsa-sparse-rows` として戻った)。
+  リベース版は stock `v1.1.0` と `v0.6.0` セットの両方に対して計測済み
   (下の段落): decode がもっとも効くところで (`llama-bench` +34.3%、MTP 込みの end-to-end
   で +16.7%)、prefill は変わらない。ただし**パッチ単体**の下の数値はすべて `v1.1.0` 以前に
   測ったもので、upstream が MMVQ のテーブル、RMS_NORM、GDN、top-k、スケジューラを書き換えて
@@ -284,6 +298,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 38 | `getrows-q4-0-block` | CUDA | prefill −10.1%、出力ビット一致、**既定オフ** (`GGML_CUDA_GETROWS_Q4_0_BLK=1`) |
 | 40 | `mmq-iq4-nl-threads` | no DP4A | IQ4_NL の MoE down 射影で +3〜4%、出力ビット一致 |
 | 41 | `top-k-radix-select` | CUDA | k = 2,051 で 133 → 74.8 µs、decode −2.3% (`v0.6.0` より前に測定)、**既定オフ** (`GGML_CUDA_TOP_K_SELECT=1`) |
+| 45 | `qwen4exp-qsa-sparse-rows` | model | 180k で prefill +66%、decode +106% (Qwen4-35B-A3B、1 スロット)。読むカーネルはバッチ形状で選ぶ |
 | 47 | `sched-split-inputs-cap` | host | ctx 262,144 / ubatch 6144 の計算バッファ 3,402 → 1,976 MiB、**既定オフ** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
 
 19・20 は既定オフである。表中の数値はそれぞれ単独で dense モデルを対象に測ったもので、
@@ -293,8 +308,11 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 測った値でもある。実際に使える速度とみなす前に、同ドキュメントの注意書きを読むこと。
 
 削除 (upstream が追い付いた): 04 (`v1.1.1`)、08、17、32、39、42、46 (`v1.1.0`)。
-45 はまだセットに入っていない — upstream の QSA/k-pool が変わったので、その上に
-gather を書き直す必要がある。
+45 は `v1.1.1` で新しい形で戻った。選択したセルを `get_rows` で集める代わりに、
+flash attention に **行リスト**として渡す (upstream の `kv_rows`。Turing 限定だった
+ゲートを緩めた)。Qwen4-35B-A3B の 180k で **prefill +66%、decode +106%** (1 スロット)。
+行リストを読むカーネルはバッチ形状で選ぶ — decode は vec、prompt 処理は tile で、
+勝つ向きが逆だからである。既定で有効、flash attention と単一ストリームのときだけ動く。
 
 適用範囲タグの定義、詳細、停止スイッチ、棄却した代案は
 **[docs/patches.ja.md](docs/patches.ja.md)** を参照。

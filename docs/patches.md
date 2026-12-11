@@ -1270,65 +1270,104 @@ for training. The `CONT` removal
 is on with no kill switch; its bit-identity rests on the whole-set comparison at
 the top of this section rather than on a check of its own.
 
-### 45 · `qwen4exp-qsa-sparse-gather` — `model` — **not in the `v1.1.0` set**
+### 45 · `qwen4exp-qsa-sparse-rows` — `model`
 
 Upstream selects the cells through its k-pool but still runs dense flash
 attention over the whole cache, with the selection scattered into an
-`n_kv`-wide mask. This gathers the selected cells' K, V and mask with `get_rows`
-and feeds flash attention one query per stream slot, so the dense path's
-`[n_kv × n_ubatch]` selection mask is never built (upstream's KQ mask input is
-still allocated and filled, though nothing reads it). The indexer scores and the
-top-k are chunked per query row (`LLAMA_QSA_CHUNK`, default 32), so the
-`[n_pool × n_ubatch]` scores are not held at once either (on `v0.5.0`, before
-the rewrite below, compute buffer 3,773 → 1,063 MiB at chunk 32; the `v0.6.0`
-figures follow the rewrite). `LLAMA_QSA_GATHER=0` returns to the dense path; so does a build or context
-without flash attention, more than one stream, or a KV cache shorter
-than twice the selected cell count (`ratio*min(n_pool, top_k/ratio) + ratio - 1`), all of which the sparse path requires.
+`n_kv`-wide mask. This hands the selection to flash attention as a **row list**
+instead: the kernel reads the selected cells through the index vector, so no
+gathered copy is built and the `[n_kv x n_ubatch]` mask is never written.
 
-At `v0.6.0` this patch was rewritten on top of upstream's k-pool. The indexer is
-split into `build_qsa_index` (the pooled block keys and the rotated queries),
-scoring goes through `ggml_lightning_indexer` against the pool tensors, the top-k
-is taken over pool blocks, and the selected cells are the pool's cell indices
-plus the incomplete tail, gathered as before. The k-pool's gather mode fills the
-indices, so padding slots address a real cell and are masked out instead of
-pointing past the cache. The block-key cache and its refresh plan are gone. On
-`v0.6.0` at ctx 262,144 / ubatch 6144 in the production configuration, the CUDA
-compute buffer is **1,976 MiB**; with `LLAMA_QSA_GATHER=0` the dense path asks for
-**12,910 MiB** and the context does not fit on the 16 GB card.
+The `v1.1.1` rewrite rides on upstream's `kv_rows` support, which until now was
+gated to Turing's MMA kernel. Two of the three kernels that can read a row list
+run on Pascal — the vec kernel (one query per block) and the tile kernel — so
+the gate in `ggml_cuda_get_best_fattn_kernel` now lets them take it. That is the
+whole CUDA-side change; it is inert unless `kv_rows` is set, which only this
+patch does, so nothing else in the tree can select a different kernel because of
+it.
 
-This patch is **on by default and changes output**: gathering the selected cells
-and running attention over them accumulates in top-k order, where the dense path
-accumulated over the whole KV behind an additive mask. The selection is the same —
-patch 41's entry depends on that order being deterministic — but the sums are not
-bit-identical to upstream.
+The two kernels are not equally capable, and `test-backend-ops` says where the
+line is: with the gate opened without conditions, **190 of the 216**
+`FLASH_ATTN_EXT` kv_rows cases fail (errors up to 8.8 in NMSE). What works is
+the vec kernel for one query per stream on a list padded to a multiple of
+`FATTN_KQ_STRIDE` (any cache type — the f16/bf16 cases pass too, so the
+condition upstream uses to keep f16 on the MMA kernel is relaxed), and the tile
+kernel for one query per stream on a **quantized** cache with a head size of 256
+or less. Wider batches (more than one query per list), f16/bf16 caches on the
+tile path and D > 256 give wrong results there. So the gate returns `NONE` for
+those shapes, which sends the op to the CPU rather than compute it wrongly, and
+the model pads a non-quantized cache onto the vec kernel. With that, the whole
+`FLASH_ATTN_EXT` set passes: 8,983/8,983, up from 190 failures.
 
-The gather writes F16 directly: with an F16 destination, CUDA's `get_rows` does
-q4_0 → float → half in one pass instead of an F32 write plus a CPY. The rounding
-is the same, so this part is **bit-identical**, and prefill gains 7% at 20k and
-3.4% at 40k while decode loses about 1%. A source whose type the device cannot
-gather falls back to the F32 write and an explicit cast, which is also what any
-CPU placement needs. (Gathering the raw q4_0 bytes instead was tried and abandoned: the
-compute buffer grew with the chunk count, 17.8 GB at ubatch 4096, and the server
-would not start.)
+**Which kernel takes the row list decides the win, and the answer is opposite
+for prefill and decode.** The vec kernel processes one query per block; the tile
+kernel loads the rows cooperatively with all warps, which hides the index load.
+Padding the list to a multiple of `FATTN_KQ_STRIDE` selects vec, leaving it
+alone selects tile. Measured on Qwen4-35B-A3B IQ4_XS (2xP100, ubatch 1024, q4_0
+cache, `llama-server`, prefill / decode t/s, prompt-processing arm forced with
+`LLAMA_QSA_GATHER_MAX_TOK`):
 
-`LLAMA_QSA_PAD=1` pads the gathered K/V and mask to a multiple of
-`FATTN_KQ_STRIDE` so flash attention takes the vector kernel instead of the tile
-kernel. Re-measured on the `v0.5.0` build (before the rewrite) by flipping only that variable, two rounds with
-the order reversed: a fresh 40k prefill **165.5 vs 178.0 s (−7.0%)** and decode
-at 40k **47.4 vs 49.0 ms/token**, During development it measured −7.8% on prefill and −18% on 262k
-speculative decode, at a VRAM peak that did not move; the re-measurement did not
-sample VRAM. Its two rounds were also not temperature-matched (the padded arm
-started a round at 48 °C against 56 °C for the unpadded one), and the decode
-figure is the same size as the spread discussed under patch 39, so read the
-prefill number and treat the decode one as noise. Output changes, and it changes for the better: the vector kernel
-accumulates VKQ in float2 where the tile kernel uses half2 on NVIDIA, so
-relative RMS against a CPU F32 reference is *lower* than the unpadded path in
-every shape measured, and a paired per-chunk perplexity comparison gives
-t = −0.36.
+| used context | dense | tile + rows | vec + rows |
+|---:|---:|---:|---:|
+| 19k | **638** / 39.4 | 562 / 41.4 | 467 / 43.2 |
+| 67k | 487 / 27.9 | **541** / 31.5 | 435 / 39.9 |
+| 134k | 356 / 19.9 | **516** / 23.9 | 415 / 36.3 |
+| 180k | 302 / 16.7 | **500** / 20.2 | 404 / 34.3 |
 
-The chunked output is joined with a pairwise concat tree rather than a
-left-leaning chain, which would recopy every earlier chunk at each step.
-`LLAMA_QSA_TREE_CONCAT`, which used to select the tree, no longer has an effect.
+So the kernel is chosen by batch shape: a batch of eight tokens or fewer (decode
+and the draft verify) takes vec, prompt processing takes tile, and the dense
+path keeps prompts whose used context is below ~40k, where it is still the
+faster one (`LLAMA_QSA_PREFILL_MIN_KV`, default 49,152). Both numbers move the
+wrong way in the other direction, which is why this is a switch and not a
+constant.
+
+At 180k in the production shape that is **+66% prefill and +106% decode**
+against the dense path. The draft head changes the picture: at that depth
+`--spec-type draft-mtp` costs about 20% of prefill and half the decode, so the
+set's recommendation for long context is to leave it off.
+
+| 180k, `--kv-unified` | prefill | decode |
+|---|---:|---:|
+| `--parallel 1`, no draft | **500 t/s** | **33.0 t/s** |
+| `--parallel 1`, `draft-mtp` | 404 t/s | 23.0 t/s |
+| `--parallel 4`, no draft | dense (302 t/s) | 33.0 t/s |
+| `--parallel 4`, `draft-mtp` | 236 t/s | 17.3 t/s |
+
+More than one slot keeps the dense path for prompt processing: with the MTP
+draft context the row list faults on device at about 64k of prompt (illegal
+memory access, reproduced twice, `--parallel 4 --kv-unified --spec-type
+draft-mtp`), while a single slot runs the same prompt with and without the
+draft, and multi-slot without the draft is fine. Since `llama-server` defaults
+to four slots, this is the one setting to change to get the prefill gain:
+`--parallel 1`. Decode is safe in every combination, and the MTP block itself —
+a separate graph whose k-pool input is built for a different ubatch — always
+keeps the dense path.
+
+`LLAMA_QSA_GATHER=0` restores the dense path, `LLAMA_QSA_PREFILL_MIN_KV`
+overrides the crossover, `LLAMA_QSA_ROW_PAD` (256 = vec, 1 = tile) pins the
+kernel, and `LLAMA_QSA_GATHER_MAX_TOK` widens the single-token arm. The patch is
+**on by default**, and only fires with flash attention and a single stream.
+
+The output matches the chunked gather this patch used before the rewrite, token
+for token, on the same prompt: both read the cache as f16 rows, where the dense
+path runs quantized flash attention and quantizes Q to q8_1. Against the dense
+path the two therefore differ by that quantization, not by the selection; the
+selection itself is upstream's, computed by the same indexer and top-k.
+
+**History.** At `v0.6.0` and `v1.1.0` the selection was gathered: `get_rows`
+copied the selected cells' K, V and mask and flash attention ran one query per
+stream slot. The gather writes f16 directly (q4_0 -> float -> half in one pass),
+which is bit-identical to the f32 write plus cast, and it is what made the patch
+pay at all: on `v0.6.0` at ctx 262,144 / ubatch 6144 the CUDA compute buffer was
+1,976 MiB against 12,910 MiB for the dense path, which does not fit the 16 GB
+card. Its costs were the extra traffic — read the cache, write the gathered copy,
+read it again — and a `LLAMA_QSA_PAD=1` switch that padded the gathered tensors
+to a multiple of `FATTN_KQ_STRIDE` to select the vec kernel (−7.0% prefill, and
+decode at the noise floor). The row list removes all of that: the cache is read
+once, there is no copy and no padding, and the kernel that reads it is chosen by
+batch shape. The gather remains reachable with `LLAMA_QSA_KVROWS=0` (the chunked
+indexer, `LLAMA_QSA_CHUNK`, default 32, survives only there) and is the arm that
+the row list was checked against token for token.
 
 ### 46 · `qwen4exp-moe-expert-cache` — `model` — **deleted at `v1.1.0`**
 

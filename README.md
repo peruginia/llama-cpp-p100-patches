@@ -32,6 +32,9 @@ repository, they are worth **−58.8% on a fresh 40k prefill**
 (431 → 177 s) and **−52% on decode at 40k** (about 101 → 49 ms/token) against the
 31-patch set — the arms differ in server options too, which is the point of them;
 see [docs/patches.md](docs/patches.md).
+63 is a later follow-up on the same Qwen4 model: it targets the prompt-processing
+expert matmuls rather than attention/offload, and is selected on sm_60 without an
+environment switch.
 Every row in the table below carries a scope tag, and
 [docs/patches.md](docs/patches.md) is grouped by it.
 

@@ -30,6 +30,8 @@ gated delta-net を持つモデルでしか発火せず、4 本は特定のモ�
 prefill が −58.8%** (431 → 177 秒)、**40k decode が −52%** (約 101 → 49 ms/token) である。
 両アームはサーバ設定も違うが、それがこのパッチ群の目的である。詳細は
 [docs/patches.ja.md](docs/patches.ja.md) を参照。
+63 は同じ Qwen4 モデルに対する後発の追加で、attention/offload ではなく prompt 処理の
+expert 行列積を対象にし、sm_60 では環境変数なしで選ばれる。
 下の表の各行に適用範囲のタグを付けてあり、[docs/patches.ja.md](docs/patches.ja.md) は
 その分類で章立てしてある。
 

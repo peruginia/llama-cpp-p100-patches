@@ -1,6 +1,6 @@
 # llama-cpp-p100-patches
 
-36 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
+37 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
 generated against **`v1.1.1`** and developed and measured on a
 **Tesla P100 (GP100, sm_60)**.
 
@@ -15,7 +15,7 @@ has full-rate HFMA2 — so llama.cpp's quantized matmul paths fall back to
 emulation and cuBLAS, while the one instruction the card is genuinely good at
 goes unused. The patches named `sm60` exploit that asymmetry.
 
-**But only 7 of the 36 are gated to Pascal-era hardware.** One more changes an
+**But only 8 of the 37 are gated to Pascal-era hardware.** One more changes an
 unconditional constant that every GPU sees. The remaining 28 are not
 hardware-scoped at all — kernel fusions, index-arithmetic fixes, two host-side
 sampler paths, five scheduler patches, two `top_k` paths that avoid sorting a
@@ -37,7 +37,7 @@ Every row in the table below carries a scope tag, and
 
 Every patch has a measurement behind it, and the measurements — including the
 alternatives that were tried and rejected — are in the comments the patches add
-to the source, except for 33–47, whose measurements are in
+to the source, except for 33–47 and 63, whose measurements are in
 [docs/patches.md](docs/patches.md) instead.
 
 ## What the set is worth
@@ -77,6 +77,20 @@ which is why the kernel choice (tile for prompt processing, vec for decode)
 decides the win. `--spec-type draft-mtp` costs about 20% of prefill and half the
 decode at that depth, and more than one server slot keeps the dense prefill, so
 the number above is a `--parallel 1` number; both are measured in
+[docs/patches.md](docs/patches.md).
+
+**63 attacks the other half of long-context prompt processing: the Qwen4 MoE
+expert matmuls.** On sm_60 the experts are computed by `MUL_MAT_ID` through
+MMQ, where upstream has no DP4A and emulates every 4×int8 dot with four chained
+`vmad`. 63 replaces the int8 MMQ tiles and dot with half2 tiles and HFMA2 for
+the three expert types (IQ4_XS, Q4_K, Q5_K), folds the block scales into the
+tiles, and converts the F32/BF16 activations directly to half2 instead of
+quantizing them to q8_1 first. On Qwen4-35B-A3B IQ4_XS (2×P100, q4_0 KV,
+`--parallel 1`, no MTP, `-ub 2048`) the same-session A/B at 67k prefill is
+557.0 → **638.1 t/s (+14.6%)** with decode unchanged (39.3 → 39.3 t/s); 16k and
+180k prefill are ~756 and ~598 t/s against ~635 and ~500–513 before, and
+fixed-text perplexity is slightly lower (6.4293 → **6.3805**). The same path is
+gated to sm_60 cc 6.0 and those types; details and tests are in
 [docs/patches.md](docs/patches.md).
 
 **Everything below this point is the older, broader measurement**, taken before
@@ -187,7 +201,7 @@ time and do not compose.
 
 ## Status
 
-- All 36 patches are generated against llama.cpp **`v1.1.1`**, where they
+- All 37 patches are generated against llama.cpp **`v1.1.1`**, where they
   apply at **zero fuzz and zero offset** (`nix flake check` verifies both, and
   that the file list matches the ordered list in `nix/patches.nix`). 45's
   CUDA-side gate is checked by `test-backend-ops -o FLASH_ATTN_EXT`
@@ -246,6 +260,12 @@ time and do not compose.
   flash-attention path (31) mishandled the new indexed per-query bias, so it now
   stays on the unchunked path when that bias is present. Throughput is in the
   paragraph above.
+- 63's HFMA2 MMQ path is checked by `test-backend-ops -o MUL_MAT_ID` on the
+  three expert types (IQ4_XS 6/6, Q4_K 94/94, Q5_K 5/5); the dense MMQ branch
+  is not selected on sm_60, but forcing it locally for validation passed 307
+  dense `MUL_MAT` cases with those types (the temporary test hook is not in the
+  patch). Fixed-text perplexity on Qwen4-35B-A3B IQ4_XS, four 2048-token chunks
+  of `p67k.txt`: 6.4293 ± 0.23792 → **6.3805 ± 0.23634**.
 - `test-backend-ops` on a P100 with the full set applied on `v0.6.0`: the full
   suite aborts in both the stock and the patched build on an upstream assertion
   (`convert_func`) in strided (`k_v` ≥ 1) `MUL_MAT` cases of quantized types other
@@ -269,7 +289,7 @@ time and do not compose.
   2 of 15 with 31 patches, 1 of 15 with all 44 — so the single red line is a
   tolerance-borderline case, not something the patches introduce.
   `TOPK_MOE(ne=[288,22,1,1],n_expert_used=8,with_norm=0)` behaves the same way at
-  a lower rate. Most of 32–47 additionally have per-patch evidence against the
+  a lower rate. Most of 32–47 and 63 additionally have per-patch evidence against the
   model they were written for (bit-identity checks, perplexity, a long-context
   benchmark), and the set as a whole has a non-regression A/B on a dense 27B
   model, in [docs/patches.md](docs/patches.md). One does not: 34 has no effect on
@@ -280,7 +300,8 @@ time and do not compose.
   longer than its chunk length, 35 where a MUL_MAT_ID moves from MMQ to MMVQ,
   36 where a speculative verify batch stops going through cuBLAS, 41 because
   its permutation is index-ascending where the sort it replaces was
-  value-descending) and say so with the evidence. Of those, 09, 12 and 31 are
+  value-descending, 63 because it accumulates the expert dot in fp16) and say so
+  with the evidence. Of those, 09, 12, 31 and 63 are
   **on by default**, and 15, 35, 36 and 41 are not. 22 is the one whose bit-identity is **measured rather than
   argued**: its `n_tokens <= 4` default comes from a dense and an MoE model
   staying identical there, not from a proof that a different compute-buffer
@@ -339,6 +360,7 @@ each was measured against the stack as it stood at the time.
 | 41 | `top-k-radix-select` | CUDA | 133 → 74.8 µs at k = 2,051, −2.3% decode (before `v0.6.0`), **off by default** (`GGML_CUDA_TOP_K_SELECT=1`) |
 | 45 | `qwen4exp-qsa-sparse-rows` | model | +66% prefill, +106% decode at 180k (Qwen4-35B-A3B, one slot); kernel picked by batch shape |
 | 47 | `sched-split-inputs-cap` | host | compute buffer at ctx 262,144 / ubatch 6144 3,402 → 1,976 MiB, **off by default** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
+| 63 | `mmq-hfma2-sm60` | sm_60 | +14.6% prefill at 67k (Qwen4-35B-A3B, one slot), decode unchanged; IQ4_XS/Q4_K/Q5_K; PPL 6.4293 → 6.3805 |
 
 Patches 19 and 20 are off by default. Their per-patch figures above were
 measured individually on a dense model; enabling both together is worth

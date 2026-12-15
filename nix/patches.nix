@@ -48,5 +48,6 @@
     ../patches/41-top-k-radix-select.patch
     ../patches/45-qwen4exp-qsa-sparse-rows.patch
     ../patches/47-sched-split-inputs-cap.patch
+    ../patches/63-mmq-hfma2-sm60.patch
   ];
 }

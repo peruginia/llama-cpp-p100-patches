@@ -2,9 +2,9 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-35 patches, grouped by scope below; the application order is the file
+37 patches, grouped by scope below; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 35 are generated against llama.cpp `v1.1.1`, where they
+on earlier ones. All 37 are generated against llama.cpp `v1.1.1`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
 
@@ -65,7 +65,7 @@ Patch numbers are not reused.
 
 Every patch carries its full reasoning — including the measurements that
 justify it and the alternatives that were tried and rejected — in the comments
-it adds to the source. This page is the index. Patches 32–47 are the exception:
+it adds to the source. This page is the index. Patches 32–47 and 63 are the exception:
 their measurements live on this page rather than in the source.
 
 **Scope** classifies who benefits:
@@ -277,6 +277,73 @@ IQ3_XXS was swept the same way and keeps 256. The other tables (DP4A Pascal,
 Ampere, Blackwell, CDNA, RDNA) are untouched; note that
 `ggml_cuda_highest_compiled_arch` decides which table a card takes, so a build
 compiled only for a no-DP4A arch sends every card here.
+
+### 63 · `mmq-hfma2-sm60` — `sm_60`
+
+MMQ for the Qwen4 MoE expert types (IQ4_XS, Q4_K, Q5_K) on sm_60. For MoE
+`MUL_MAT_ID`, `ggml_cuda_should_use_mmq` already selects MMQ on Pascal, where
+there is no DP4A; upstream dequantizes the weights to int8 tiles and emulates
+each 4×int8 dot with four chained `vmad`. 63 replaces the tiles and the dot
+with half2 tiles and `hfma2`.
+
+- `hfma2-i8-sm60.cuh`: four signed int8 values in one 32-bit word become two
+  half2 pairs by flipping the sign bit and ORing the unsigned byte into the low
+  bits of the fp16 exponent 2^10 (`0x6400 | u = 1024 + u = 1152 + b`),
+  subtracting 1152 exactly (Sterbenz), then one `hmul2` by the scale. No
+  I2F/F2F conversion instruction.
+- `mmq-hfma2-sm60.cuh`: half loaders fold the block scales (and Q4_K/Q5_K mins)
+  into the half values. IQ4_XS uses the existing `kvalues_iq4nl` lookup; Q4_K
+  and Q5_K extract the nibbles and high bits, form exact half `q` with the 1024
+  bias, and `hfma2(q, d, -m)`. Each call loads one 128-value K half of the
+  256-value block into a tile row of 64 half2 words + 4 words pad
+  (`MMQ_HFMA2_X_STRIDE = 68`), two rows per warp, eight values per thread.
+  `vec_dot` accumulates the whole 128-value half in two half2 accumulators per
+  output pair, loads y once per j and reuses it across the two row groups, and
+  converts to float once per half. At J=64, I=64, 256 threads the kernel has
+  2,048 `HFMA2` and 320 `LDS.128` per 256-value block, 111 registers and
+  34,048 B shared memory (one block per SM).
+- `quantize.cu` / `quantize.cuh`: F32/BF16 activations are converted directly
+  to the same half2 block layout (64 half2 words per 128 values, consecutive
+  value pairs, coalesced 8 B per thread), with kernels for normal, ids and the
+  dedup-broadcast scatter path. This replaces `quantize_mmq_q8_1` plus the
+  separate int8→half2 pass and avoids q8_1 rounding of the activations.
+
+The path is selected only when compiled for sm_60 and running on cc 6.0
+(`__CUDA_ARCH__ == 600`, `highest_compiled_arch(600) == 600`), on NVIDIA, for
+those three types. There is no environment switch. These types keep 256
+threads and I=64 in the `pascal_older` config table; IQ4_XS moves its J=64
+entries from occupancy 2 to 1 because shared memory fits one block (smaller J
+keeps 2), while Q4_K/Q5_K already used occupancy 1.
+
+**Performance.** Qwen4-35B-A3B IQ4_XS, 2×P100, q4_0 KV, `--parallel 1`, no MTP,
+`-ub 2048`, `llama-server`: same-session A/B at 67k (67,370 tokens, ctx
+131,072) prefill 557.0 → **638.1 t/s (+14.6%)**, decode 39.3 → 39.3 t/s
+(unchanged). 16k (19,025 tokens, ctx 32,768) 756.1 / 42.3 t/s against the
+earlier baseline ~635 prefill; 180k (180,076 tokens, ctx 196,608) 598.1 / 33.8
+t/s against ~500–513 / 33. Perplexity on four 2048-token chunks of `p67k.txt`:
+6.4293 ± 0.23792 → **6.3805 ± 0.23634** (slightly lower, not a degradation:
+direct F16 activations replace q8_1). The corrected gate microbenchmark
+(`bench/mmq_hfma2_gate.cu`, not part of the patch) measured 1.74× for
+HFMA2 with four independent dot chains, 128-bit loads and register scales. On
+the synthetic `MUL_MAT_ID` shape n_mats=32/n_used=4/m=1792/n=512/k=2048 the
+matmul kernel is 3.03 ms and the old post-quantize convert kernel cost
+0.242 ms before the direct activation converter removed it.
+
+**Tests.** `test-backend-ops -o MUL_MAT_ID` passes for all three types
+(IQ4_XS 6/6, Q4_K 94/94, Q5_K 5/5). The dense MMQ branch is not reached on
+sm_60 (`should_use_mmq` returns false for dense) but forcing it locally for
+validation passed all 307 dense `MUL_MAT` cases matching those types
+(including f16/bf16 src1 and broadcast/permuted batch shapes); the test hook is
+not in the patch. Accuracy is not bit-identical; NMSE tolerance and the
+fixed-text perplexity above are the check.
+
+**Tried and rejected.** Converting int8 to half2 inside `vec_dot` (0.14× in the
+gate); keeping full 256-value x rows in the tile (I=32 full tile + J=64 y did
+not fit 48 KiB shared); 512 threads at J=64 (1 block/SM with only 4 output
+pairs per thread, 3.65 vs 3.33 ms on the n=512 perf case); accumulating and
+converting per 32-value group (3.62 vs 3.33 ms before the direct converter, and
+4× the conversion instructions); quantizing to q8_1 then converting to half2 in
+a second kernel (removed by the direct F32/BF16→half2 kernel).
 
 ## Architecture-independent CUDA
 

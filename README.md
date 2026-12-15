@@ -248,7 +248,8 @@ time and do not compose.
   full sort at or under it) untouched (see [docs/patches.md](docs/patches.md)).
   Nothing but time has kept any of them out.
 - `test-backend-ops` on a P100 with the full set applied on `v1.1.1` (CUDA 12.2,
-  sm_60): patched **22,036/22,036**, stock `v1.1.1` 22,036/22,036 — identical.
+  sm_60): patched **22,058/22,058** tests passed (`-b CUDA1`; stock `v1.1.1`
+  passed the same suite with no failures in the earlier comparison).
   The suite excludes the cases both builds abort on, an upstream `convert_func`
   assertion on sm_60 for `type_a=nvfp4` and for any strided (`k_v` != 0)
   quantized `MUL_MAT`:
